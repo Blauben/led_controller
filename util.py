@@ -58,11 +58,12 @@ def get_sunset():
     endpoint = "https://api.sunrise-sunset.org/json"
     with requests.Session() as session:
         response = session.get(
-            endpoint, params={"lat": 510507.7, "lng": 102245.4, "tzid": "Europe/Berlin"}
+            endpoint,
+            params={"lat": 48.765079, "lng": 11.42372, "tzid": "Europe/Berlin"},
         )
+        response.raise_for_status()
         data = response.json()
-        sunset_time = data["results"]["sunset"]
-        adjusted_sunset_datetime = datetime.datetime.strptime(
-            sunset_time, "%I:%M:%S %p"
-        ) + datetime.timedelta(hours=1 if is_daylight_saving_time() else 0)
-        return adjusted_sunset_datetime.strftime("%I:%M:%S %p")
+        if data.get("status") != "OK":
+            raise RuntimeError(f"Sunset API said no: {data}")
+        # tzid already gives local time incl. DST, no manual offset needed
+        return data["results"]["sunset"]

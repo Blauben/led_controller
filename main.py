@@ -132,7 +132,12 @@ async def autostart_at_sunset_job(driver: LEDDriver, args: argparse.Namespace):
 
 
 async def run_autostart_at_sunset(driver: LEDDriver, args: argparse.Namespace):
-    sunset_time = dt.strptime(get_sunset(), "%I:%M:%S %p").time()
+    try:
+        sunset_time = dt.strptime(get_sunset(), "%I:%M:%S %p").time()
+    except Exception as e:
+        logger.warning("Error getting sunset time. Setting to 07.00 PM: %s", e)
+        sunset_time = dt.strptime("7:00:00 PM", "%I:%M:%S %p").time()
+
     sunset = dt.combine(date.today(), sunset_time)
     logger.debug("Sunset time: %s", sunset)
 

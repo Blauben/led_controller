@@ -168,6 +168,21 @@ async def execute_instr(driver: LEDDriver, instr: str):
 async def handle_cli_args(driver: LEDDriver, args: argparse.Namespace):
     if args.autostart:
         await run_autostart_at_sunset(driver, args)
+        return
+
+    parsed_commands = []
+    for instr in args.commands:
+        instr = instr.strip().replace(";", " ")
+        if instr == "":
+            continue
+        elif instr.isdigit() is False:
+            parsed_commands.append(instr)
+        elif instr.strip().isdigit():
+            # If the argument is a number, append it to the last command in the list as it is likely an argument for that command
+            parsed_commands[-1] = f"{parsed_commands[-1]} {instr}"
+
+    for instr in parsed_commands:
+        await execute_instr(driver, instr)
 
 
 async def cli_loop(driver: LEDDriver):
@@ -218,6 +233,9 @@ async def argparser(driver: LEDDriver):
         "--randomize",
         action="store_true",
         help="Randomize the LED color on startup. This option is only effective when used with --autostart.",
+    )
+    parser.add_argument(
+        "commands", nargs=argparse.REMAINDER, help="Commands to execute in CLI mode."
     )
     return parser.parse_args()
 

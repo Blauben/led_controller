@@ -247,7 +247,18 @@ async def main():
     generate_config()
     logger.info("Using config parameters: %s", driver.config)
     register_sighandlers(driver)
-    await driver.led_connect_loop()
+    try:
+        await run(driver, args)
+    finally:
+        # always let go of the strip, otherwise the next run can't find it
+        await driver.disconnect()
+    logger.info("Exiting...")
+
+
+async def run(driver: LEDDriver, args: argparse.Namespace):
+    if not args.autostart:
+        # autostart connects at sunset, no point blocking the strip for hours
+        await driver.led_connect_loop()
     if not sys.stdin.isatty():
         logger.debug(f"Reading from stdin...")
         instr = sys.stdin.read()
@@ -259,7 +270,6 @@ async def main():
         await handle_cli_args(driver, args)
     else:
         await cli_loop(driver)
-    logger.info("Exiting...")
 
 
 if __name__ == "__main__":

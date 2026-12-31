@@ -59,7 +59,7 @@ def pick_color_hex() -> str | None:
 class LEDDriver:
     config: dict
     signal_received = asyncio.Event()
-    client: BleakClient | None
+    client: BleakClient | None = None
 
     def __init__(self, config_file="config.yml"):
         self.setup(config_file)
@@ -74,16 +74,21 @@ class LEDDriver:
         self.config = yaml.safe_load(open(config_file, "r").read())
         asyncio.create_task(self.schedule_cleanup())
 
-    async def send_command(self, command: bytes) -> None:
+    async def send_command(self, command: bytes, retry: bool = True) -> None:
+        # connect lazily, so nobody hogs the strip while idling
+        if self.client is None or not self.client.is_connected:
+            await self.led_connect_loop()
         try:
             logger.debug(f"Sending command: {command}")
             await self.client.write_gatt_char(
                 self.config["gatt_char_uuid"], command, response=False
             )
         except BleakError as e:
+            if not retry:
+                raise
             logger.warning("Command failed. Reestablishing connection: %s", e)
-            await self.led_connect_loop()
-            await self.send_command(command)
+            await self.disconnect()
+            await self.send_command(command, retry=False)
 
     async def discover_device(self):
         return await BleakScanner.find_device_by_address(
@@ -96,7 +101,7 @@ class LEDDriver:
         for retry in range(max_retries):
             try:
                 await self.__led_connect()
-                break
+                return
             except Exception as e:
                 logger.error(
                     "Could not connect to BLE LED. Is there an existing or old connection? "
@@ -105,6 +110,8 @@ class LEDDriver:
                     max_retries,
                     e,
                 )
+                await self.disconnect()
+        raise ConnectionError(f"Gave up connecting to {self.config['led_mac']}.")
 
     async def await_connection(self):
         total_retries = 3
@@ -121,6 +128,8 @@ class LEDDriver:
                 )
 
     async def __led_connect(self) -> None:
+        # kill the old client first, a dangling one keeps the link open and the strip stops advertising
+        await self.disconnect()
         device = await self.discover_device()
         if device is None:
             raise BleakError("Discovery of BLE device failed")
@@ -145,15 +154,27 @@ class LEDDriver:
         color = "ff0000" if color is None else str(color).replace("#", "").strip()
         await self.send_command(color_command(rgb_hex=color))
 
+    async def disconnect(self) -> None:
+        client, self.client = self.client, None
+        if client is None:
+            return
+        try:
+            await client.disconnect()
+        except Exception as e:
+            logger.debug("Disconnect failed, whatever: %s", e)
+
     async def close(self) -> None:
-        await self.client.disconnect()
-        return
+        await self.disconnect()
 
     async def schedule_cleanup(self) -> None:
         await self.signal_received.wait()
         logger.info("Cleaning up.")
-        await self.send_command(power_command(turnOn=False))
-        await self.client.disconnect()
+        if self.client is None or not self.client.is_connected:
+            return  # nothing to turn off, don't start a 50x reconnect dance on ctrl+c
+        try:
+            await self.send_command(power_command(turnOn=False), retry=False)
+        finally:
+            await self.disconnect()
 
     async def schedule_poweroff(self, minutes):
         await self.send_command(sync_time_command())

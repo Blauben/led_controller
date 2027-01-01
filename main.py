@@ -6,6 +6,7 @@ from datetime import date, datetime as dt
 import logging.handlers
 import re
 import signal
+import threading
 from functools import partial
 from collections.abc import Callable, Awaitable
 from typing import Any
@@ -112,13 +113,43 @@ def generate_config():
     exit(0)
 
 
-def sighandler(driver, signum, frame):
-    driver.signal_received.set()
+def sighandler(driver: LEDDriver, loop: asyncio.AbstractEventLoop, signum, frame):
+    if driver.signal_received.is_set():
+        # second ctrl+c, user's done waiting for cleanup
+        logger.warning("Signal received again. Killing it.")
+        os._exit(130)
+    logger.info("Signal %d received. Stopping...", signum)
+    # threadsafe so the loop actually wakes up instead of napping in select
+    loop.call_soon_threadsafe(driver.signal_received.set)
 
 
 def register_sighandlers(driver: LEDDriver):
-    signal.signal(signal.SIGINT, partial(sighandler, driver))
-    signal.signal(signal.SIGTERM, partial(sighandler, driver))
+    handler = partial(sighandler, driver, asyncio.get_running_loop())
+    signal.signal(signal.SIGINT, handler)
+    signal.signal(signal.SIGTERM, handler)
+
+
+async def read_line(prompt: str) -> str:
+    """input() but without freezing the event loop. Daemon thread so a pending input() doesn't keep us alive on exit."""
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+
+    def deliver(setter, value):
+        if not fut.done():  # might be cancelled already
+            setter(value)
+
+    def reader():
+        try:
+            result = (fut.set_result, input(prompt))
+        except BaseException as e:
+            result = (fut.set_exception, e)
+        try:
+            loop.call_soon_threadsafe(deliver, *result)
+        except RuntimeError:
+            pass  # loop's gone, nobody cares anymore
+
+    threading.Thread(target=reader, daemon=True).start()
+    return await fut
 
 
 async def autostart_at_sunset_job(driver: LEDDriver, args: argparse.Namespace):
@@ -157,9 +188,6 @@ async def execute_instr(driver: LEDDriver, instr: str):
     command_call = await parse_instr(driver, instr)
     try:
         await command_call()
-    except KeyboardInterrupt:
-        logger.info("KeyboardInterrupt received. Exiting...")
-        exit(0)
     except Exception as e:
         logger.exception("Unhandled exception! Continuing: %s", e)
         pass
@@ -188,7 +216,10 @@ async def handle_cli_args(driver: LEDDriver, args: argparse.Namespace):
 async def cli_loop(driver: LEDDriver):
     print(f"{build_help_page(async_command_map(driver))}\n")
     while run_main_loop:
-        instr = input("> ")
+        try:
+            instr = await read_line("> ")
+        except EOFError:
+            return  # stdin closed / ctrl+z, treat like q
         await execute_instr(driver, instr)
 
 
@@ -253,11 +284,19 @@ async def main():
     generate_config()
     logger.info("Using config parameters: %s", driver.config)
     register_sighandlers(driver)
+    # race the actual work against the signal, whoever finishes first wins
+    work = asyncio.create_task(run(driver, args))
+    stop = asyncio.create_task(driver.signal_received.wait())
     try:
-        await run(driver, args)
+        await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
     finally:
+        stop.cancel()
+        work.cancel()  # no-op if it's done already
+        await asyncio.gather(work, return_exceptions=True)
         # always let go of the strip, otherwise the next run can't find it
-        await driver.disconnect()
+        await driver.cleanup()
+    if not work.cancelled() and (err := work.exception()) is not None:
+        raise err
     logger.info("Exiting...")
 
 

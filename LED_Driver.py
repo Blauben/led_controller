@@ -118,7 +118,6 @@ class LEDDriver:
 
     def setup(self, config_file):
         self.config = yaml.safe_load(open(config_file, "r").read())
-        asyncio.create_task(self.schedule_cleanup())
 
     async def send_command(self, command: bytes, retry: bool = True) -> None:
         # connect lazily, so nobody hogs the strip while idling
@@ -220,15 +219,16 @@ class LEDDriver:
     async def close(self) -> None:
         await self.disconnect()
 
-    async def schedule_cleanup(self) -> None:
-        await self.signal_received.wait()
-        logger.info("Cleaning up.")
-        if self.client is None or not self.client.is_connected:
-            return  # nothing to turn off, don't start a 50x reconnect dance on ctrl+c
-        try:
-            await self.send_command(power_command(turnOn=False), retry=False)
-        finally:
-            await self.disconnect()
+    async def cleanup(self) -> None:
+        # only kill the lights when we got ctrl+c'd, normal exits leave them alone
+        connected = self.client is not None and self.client.is_connected
+        if self.signal_received.is_set() and connected:
+            logger.info("Cleaning up.")
+            try:
+                await self.send_command(power_command(turnOn=False), retry=False)
+            except Exception as e:
+                logger.warning("Couldn't turn the strip off, whatever: %s", e)
+        await self.disconnect()
 
     async def schedule_poweroff(self, minutes):
         await self.send_command(sync_time_command())

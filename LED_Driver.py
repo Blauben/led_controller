@@ -42,6 +42,51 @@ def sync_time_command() -> bytes:
     )
 
 
+def is_admin() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+async def restart_bluetooth_service() -> bool:
+    """Restarts the windows bluetooth service, nukes any zombie BLE links windows is still holding."""
+    if sys.platform != "win32":
+        logger.warning("Bluetooth service restart only works on windows, skipping.")
+        return False
+    if not is_admin():
+        logger.warning(
+            "Want to restart the bluetooth service but not running as admin. "
+            "Run elevated or restart it yourself."
+        )
+        return False
+
+    logger.warning("Restarting bluetooth service (bthserv).")
+    proc = await asyncio.create_subprocess_exec(
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Restart-Service -Name bthserv -Force -ErrorAction Stop",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        logger.error(
+            "Bluetooth service restart failed: %s", stderr.decode(errors="replace")
+        )
+        return False
+    # give the stack a moment to wake up again
+    await asyncio.sleep(5)
+    logger.info("Bluetooth service restarted.")
+    return True
+
+
 def pick_color_hex() -> str | None:
     root = tk.Tk()
     root.withdraw()
@@ -60,6 +105,7 @@ class LEDDriver:
     config: dict
     signal_received = asyncio.Event()
     client: BleakClient | None = None
+    allow_ble_restart: bool = False  # flipped on via --allow-ble-restart
 
     def __init__(self, config_file="config.yml"):
         self.setup(config_file)
@@ -97,6 +143,12 @@ class LEDDriver:
 
     async def led_connect_loop(self):
         max_retries = int(self.config["connection_retries"])
+        # 0 = never restart bluetooth, same as not passing --allow-ble-restart
+        restart_every = (
+            int(self.config.get("bt_restart_after_failures", 3))
+            if self.allow_ble_restart
+            else 0
+        )
         logger.info(f"Connecting to BLE LED strip.")
         for retry in range(max_retries):
             try:
@@ -111,6 +163,8 @@ class LEDDriver:
                     e,
                 )
                 await self.disconnect()
+                if restart_every > 0 and (retry + 1) % restart_every == 0:
+                    await restart_bluetooth_service()
         raise ConnectionError(f"Gave up connecting to {self.config['led_mac']}.")
 
     async def await_connection(self):

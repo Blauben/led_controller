@@ -235,6 +235,11 @@ async def argparser(driver: LEDDriver):
         help="Randomize the LED color on startup. This option is only effective when used with --autostart.",
     )
     parser.add_argument(
+        "--allow-ble-restart",
+        action="store_true",
+        help="Restart the Windows bluetooth service after repeated failed connects (needs admin). Off by default.",
+    )
+    parser.add_argument(
         "commands", nargs=argparse.REMAINDER, help="Commands to execute in CLI mode."
     )
     return parser.parse_args()
@@ -243,6 +248,7 @@ async def argparser(driver: LEDDriver):
 async def main():
     driver = LEDDriver()
     args = await argparser(driver)
+    driver.allow_ble_restart = args.allow_ble_restart
     logger.info("Starting LED Controller")
     generate_config()
     logger.info("Using config parameters: %s", driver.config)
@@ -266,7 +272,9 @@ async def run(driver: LEDDriver, args: argparse.Namespace):
             f"Received piped data: %s. Treating as instruction and exiting...", instr
         )
         await parse_stdin_stream(driver, instr)
-    elif len(sys.argv) > 1:
+    elif (
+        args.autostart or args.commands
+    ):  # plain flags alone still get the interactive cli
         await handle_cli_args(driver, args)
     else:
         await cli_loop(driver)
